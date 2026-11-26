@@ -38,6 +38,17 @@ bool QoiDecode(uint32_t &width, uint32_t &height, uint8_t &channels, uint8_t &co
 
 
 bool QoiEncode(uint32_t width, uint32_t height, uint8_t channels, uint8_t colorspace) {
+    if (width == 0 || height == 0 || (channels != 3 && channels != 4) || colorspace > 1) {
+        return false;
+    }
+    // The supplied byte reader assumes a byte is available.
+    auto read = []() -> uint8_t {
+        if (std::cin.rdbuf()->sgetc() == std::char_traits<char>::eof()) {
+            std::cin.setstate(std::ios::failbit);
+            return 0;
+        }
+        return QoiReadU8();
+    };
 
     // qoi-header part
 
@@ -57,7 +68,7 @@ bool QoiEncode(uint32_t width, uint32_t height, uint8_t channels, uint8_t colors
 
     /* qoi-data part */
     int run = 0;
-    int px_num = width * height;
+    const uint64_t px_num = uint64_t(width) * height;
 
     uint8_t history[64][4];
     memset(history, 0, sizeof(history));
@@ -70,13 +81,60 @@ bool QoiEncode(uint32_t width, uint32_t height, uint8_t channels, uint8_t colors
     pre_b = 0u;
     pre_a = 255u;
 
-    for (int i = 0; i < px_num; ++i) {
-        r = QoiReadU8();
-        g = QoiReadU8();
-        b = QoiReadU8();
-        if (channels == 4) a = QoiReadU8();
+    for (uint64_t i = 0; i < px_num; ++i) {
+        r = read();
+        g = read();
+        b = read();
+        if (channels == 4) a = read();
+        if (!std::cin) return false;
 
-        // TODO
+        if (r == pre_r && g == pre_g && b == pre_b && a == pre_a) {
+            if (++run == 62 || i + 1 == px_num) {
+                QoiWriteU8(QOI_OP_RUN_TAG | (run - 1));
+                run = 0;
+            }
+        } else {
+            if (run != 0) {
+                QoiWriteU8(QOI_OP_RUN_TAG | (run - 1));
+                run = 0;
+            }
+            const int index = QoiColorHash(r, g, b, a);
+            if (history[index][0] == r && history[index][1] == g &&
+                history[index][2] == b && history[index][3] == a) {
+                QoiWriteU8(QOI_OP_INDEX_TAG | index);
+            } else {
+                history[index][0] = r;
+                history[index][1] = g;
+                history[index][2] = b;
+                history[index][3] = a;
+                if (a != pre_a) {
+                    QoiWriteU8(QOI_OP_RGBA_TAG);
+                    QoiWriteU8(r);
+                    QoiWriteU8(g);
+                    QoiWriteU8(b);
+                    QoiWriteU8(a);
+                } else {
+                    // QOI differences wrap modulo 256, including across 0/255.
+                    const int dr = ((int(r) - pre_r + 128) & 255) - 128;
+                    const int dg = ((int(g) - pre_g + 128) & 255) - 128;
+                    const int db = ((int(b) - pre_b + 128) & 255) - 128;
+                    const int dr_dg = dr - dg;
+                    const int db_dg = db - dg;
+                    if (dr >= -2 && dr <= 1 && dg >= -2 && dg <= 1 && db >= -2 && db <= 1) {
+                        QoiWriteU8(QOI_OP_DIFF_TAG | ((dr + 2) << 4) | ((dg + 2) << 2) | (db + 2));
+                    } else if (dg >= -32 && dg <= 31 && dr_dg >= -8 && dr_dg <= 7 &&
+                               db_dg >= -8 && db_dg <= 7) {
+                        QoiWriteU8(QOI_OP_LUMA_TAG | (dg + 32));
+                        QoiWriteU8(((dr_dg + 8) << 4) | (db_dg + 8));
+                    } else {
+                        QoiWriteU8(QOI_OP_RGB_TAG);
+                        QoiWriteU8(r);
+                        QoiWriteU8(g);
+                        QoiWriteU8(b);
+                    }
+                }
+            }
+        }
 
         pre_r = r;
         pre_g = g;
@@ -85,44 +143,89 @@ bool QoiEncode(uint32_t width, uint32_t height, uint8_t channels, uint8_t colors
     }
 
     // qoi-padding part
-    for (int i = 0; i < sizeof(QOI_PADDING) / sizeof(QOI_PADDING[0]); ++i) {
-        QoiWriteU8(QOI_PADDING[i]);
+    for (uint8_t byte : QOI_PADDING) {
+        QoiWriteU8(byte);
     }
 
-    return true;
+    return bool(std::cout);
 }
 
 bool QoiDecode(uint32_t &width, uint32_t &height, uint8_t &channels, uint8_t &colorspace) {
+    auto read = []() -> uint8_t {
+        if (std::cin.rdbuf()->sgetc() == std::char_traits<char>::eof()) {
+            std::cin.setstate(std::ios::failbit);
+            return 0;
+        }
+        return QoiReadU8();
+    };
 
-    char c1 = QoiReadChar();
-    char c2 = QoiReadChar();
-    char c3 = QoiReadChar();
-    char c4 = QoiReadChar();
+    char c1 = read();
+    char c2 = read();
+    char c3 = read();
+    char c4 = read();
     if (c1 != 'q' || c2 != 'o' || c3 != 'i' || c4 != 'f') {
         return false;
     }
 
     // read image width
-    width = QoiReadU32();
+    width = 0;
+    for (int i = 0; i < 4; ++i) width = (width << 8) | read();
     // read image height
-    height = QoiReadU32();
+    height = 0;
+    for (int i = 0; i < 4; ++i) height = (height << 8) | read();
     // read channel number
-    channels = QoiReadU8();
+    channels = read();
     // read color space specifier
-    colorspace = QoiReadU8();
+    colorspace = read();
+    if (!std::cin || width == 0 || height == 0 ||
+        (channels != 3 && channels != 4) || colorspace > 1) return false;
 
     int run = 0;
-    int px_num = width * height;
+    const uint64_t px_num = uint64_t(width) * height;
 
     uint8_t history[64][4];
     memset(history, 0, sizeof(history));
 
-    uint8_t r, g, b, a;
-    a = 255u;
+    uint8_t r = 0, g = 0, b = 0, a = 255;
 
-    for (int i = 0; i < px_num; ++i) {
+    for (uint64_t i = 0; i < px_num; ++i) {
 
-        // TODO
+        if (run != 0) {
+            --run;
+        } else {
+            const uint8_t tag = read();
+            if (tag == QOI_OP_RGB_TAG || tag == QOI_OP_RGBA_TAG) {
+                r = read();
+                g = read();
+                b = read();
+                if (tag == QOI_OP_RGBA_TAG) a = read();
+            } else if ((tag & QOI_MASK_2) == QOI_OP_INDEX_TAG) {
+                const int index = tag & 63;
+                r = history[index][0];
+                g = history[index][1];
+                b = history[index][2];
+                a = history[index][3];
+            } else if ((tag & QOI_MASK_2) == QOI_OP_DIFF_TAG) {
+                r = uint8_t(r + ((tag >> 4) & 3) - 2);
+                g = uint8_t(g + ((tag >> 2) & 3) - 2);
+                b = uint8_t(b + (tag & 3) - 2);
+            } else if ((tag & QOI_MASK_2) == QOI_OP_LUMA_TAG) {
+                const uint8_t second = read();
+                const int dg = (tag & 63) - 32;
+                r = uint8_t(r + dg + (second >> 4) - 8);
+                g = uint8_t(g + dg);
+                b = uint8_t(b + dg + (second & 15) - 8);
+            } else {
+                run = tag & 63;
+                if (uint64_t(run) >= px_num - i) return false;
+            }
+            if (!std::cin) return false;
+            const int index = QoiColorHash(r, g, b, a);
+            history[index][0] = r;
+            history[index][1] = g;
+            history[index][2] = b;
+            history[index][3] = a;
+        }
 
         QoiWriteU8(r);
         QoiWriteU8(g);
@@ -131,11 +234,11 @@ bool QoiDecode(uint32_t &width, uint32_t &height, uint8_t &channels, uint8_t &co
     }
 
     bool valid = true;
-    for (int i = 0; i < sizeof(QOI_PADDING) / sizeof(QOI_PADDING[0]); ++i) {
-        if (QoiReadU8() != QOI_PADDING[i]) valid = false;
+    for (uint8_t byte : QOI_PADDING) {
+        if (read() != byte) valid = false;
     }
 
-    return valid;
+    return valid && bool(std::cin) && bool(std::cout);
 }
 
 #endif // QOI_FORMAT_CODEC_QOI_H_
